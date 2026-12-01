@@ -6,6 +6,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:http/http.dart' as http;
 
 import '../app_config.dart';
+import '../runtime/api_session.dart';
 
 /// タブレットの稼働状況を、一定間隔でバックエンド(/api/heartbeat)に知らせる。
 ///
@@ -27,6 +28,9 @@ class DeviceMonitor {
   /// 画面側が登録する。状態の変更箇所ごとに通知を足さずに済むようにしている。
   String Function()? stateProvider;
 
+  /// 端末が持っている音声パックの版を返す関数(ダッシュボードに出す)。無ければ null を返す。
+  String? Function()? voicePackVersionProvider;
+
   int _sttFailures = 0;
   int _apiFailures = 0;
   String? _lastError;
@@ -46,6 +50,7 @@ class DeviceMonitor {
     _timer?.cancel();
     _timer = null;
     stateProvider = null;
+    voicePackVersionProvider = null;
   }
 
   void recordSttFailure(String message) {
@@ -105,8 +110,9 @@ class DeviceMonitor {
     } catch (_) {}
 
     return {
-      'deviceId': kDeviceId,
+      'deviceId': ApiSession.instance.deviceId,
       'appVersion': kAppVersion,
+      'voicePackVersion': voicePackVersionProvider?.call(),
       'appState': stateProvider?.call(),
       'batteryLevel': batteryLevel,
       'charging': charging,
@@ -124,16 +130,15 @@ class DeviceMonitor {
     _sending = true;
     try {
       final payload = await _buildPayload();
-      await http
+      final res = await http
           .post(
-            Uri.parse('$kApiBaseUrl/api/heartbeat'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-            },
+            ApiSession.instance.uri('/api/heartbeat'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 8));
+      // 停止された端末かどうかを、定期の報告の応答から知る
+      ApiSession.instance.noteResponse(res.statusCode, res.bodyBytes);
     } catch (_) {
       // 監視の失敗で会話を止めない。送れなかった分は次回の送信で追いつく。
     } finally {

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../app_config.dart';
+import '../runtime/api_session.dart';
 import '../l10n/app_locale.dart';
 import '../monitoring/device_monitor.dart';
 import 'survey_draft.dart';
@@ -42,11 +42,8 @@ Future<SurveySubmitResult> submitSurvey({
 
   try {
     final response = await httpClient.post(
-      Uri.parse('$kApiBaseUrl/api/survey'),
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': kApiFunctionKey,
-      },
+      ApiSession.instance.uri('/api/survey'),
+      headers: ApiSession.instance.headers(),
       body: jsonEncode(draft.toRequestBody(locale)),
     );
 

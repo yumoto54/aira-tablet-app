@@ -1,27 +1,44 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Directory;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
+import 'activation_page.dart';
 import 'app_config.dart';
+import 'runtime/api_session.dart';
 import 'l10n/app_locale.dart';
 import 'l10n/app_strings.dart';
 import 'monitoring/device_monitor.dart';
+import 'monitoring/network_status.dart';
 import 'net/retrying_post.dart';
+import 'game/slot_game_page.dart';
+import 'sensor/approach_watcher.dart';
 import 'survey/survey_flow_page.dart';
+import 'voicepack/voice_pack.dart';
+import 'voicepack/voice_pack_sync.dart';
+import 'widgets/expo_ai_logo.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await ApiSession.instance.load();
   runApp(const AiraApp());
 }
 
-class AiraApp extends StatelessWidget {
+class AiraApp extends StatefulWidget {
   const AiraApp({super.key});
 
+  @override
+  State<AiraApp> createState() => _AiraAppState();
+}
+
+class _AiraAppState extends State<AiraApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -30,7 +47,13 @@ class AiraApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
         useMaterial3: true,
       ),
-      home: const AiraHomePage(),
+      // 未登録(起動コードが要る)なら登録画面。登録できたら、通常の画面に切り替える。
+      home: ValueListenableBuilder<int>(
+        valueListenable: ApiSession.instance.epoch,
+        builder: (context, _, _) => ApiSession.instance.needsActivation
+            ? ActivationPage(onActivated: () => setState(() {}))
+            : const AiraHomePage(key: ValueKey('home')),
+      ),
     );
   }
 }
@@ -83,14 +106,33 @@ class _AiraHomePageState extends State<AiraHomePage>
 
   /// アバターの絵柄('photo' / 'anime')。起動時はビルド指定(kAvatarStyle)、
   /// 画面上のボタンでその場で切り替えられる(会場デモ用)。
-  String _avatarStyle = kAvatarStyle;
+  String _avatarStyle = ApiSession.instance.config.avatarStyle;
   String _recognizedText = '';
   String _airaReplyText = '';
   String _currentMouthShape = 'neutral';
   String _errorMessage = '';
 
   bool _speechAvailable = false;
+
+  /// 聞き取りが話の途中でエンジン側に切られたとき、それまでに認識できた文を持ち越すための置き場。
+  String _carryText = '';
+  DateTime _listenStartedAt = DateTime.now();
+  DateTime _lastWordsAt = DateTime.now();
+  int _listenRestarts = 0;
+
+  /// 1回の「話しかける」の最長時間。ボタンで終わるのが基本だが、押し忘れても止まるようにする。
+  static const Duration _maxListenTotal = Duration(seconds: 30);
+
+  /// 新しい言葉が出ないまま、この時間たったら「話し終わった」とみなして送信する。
+  static const Duration _silenceToFinish = Duration(seconds: 6);
+
+  /// エンジンに切られても聞き直す回数の上限(暴走防止)。
+  static const int _maxListenRestarts = 6;
   Timer? _mouthCueTimer;
+
+  Directory? _voicePackDir;
+  Timer? _voicePackSyncTimer;
+  bool _syncingVoicePack = false;
 
   /// マイクボタンの「聞いています」リングを脈打たせるためのアニメーション。
   /// 録音中かどうかに関わらず回し続け、表示側(AnimatedBuilder)で
@@ -115,6 +157,15 @@ class _AiraHomePageState extends State<AiraHomePage>
   /// 直近の会話。「はい」「それお願いします」のような短い返事を、AIが
   /// 直前のやりとりと結びつけて理解できるように、バックエンドへ一緒に送る。
   final List<Map<String, String>> _chatHistory = [];
+
+  /// 1回の会話(最後のやりとりから一定時間あくまで)を表す、ランダムな匿名の番号。
+  /// 個人を特定する情報ではなく、質問ログで「同じ人の続きの質問」をつなげるために使う。
+  String _sessionId = '';
+
+  String _newSessionId() {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    return List.generate(12, (_) => chars[_random.nextInt(chars.length)]).join();
+  }
   DateTime? _lastChatAt;
 
   /// この時間しゃべりかけられなかったら、次の来場者とみなして履歴を捨てる。
@@ -132,6 +183,8 @@ class _AiraHomePageState extends State<AiraHomePage>
   static const Duration _attractIdleDelay = Duration(seconds: 35);
 
   Timer? _attractTimer;
+  ApproachWatcher? _approachWatcher;
+  DateTime? _lastGreetAt;
 
   /// 今再生している発話が、ユーザーとの会話(通常ターン)ではなく
   /// アトラクトモードの呼び込みかどうか。会話ターン数のカウントや
@@ -159,8 +212,15 @@ class _AiraHomePageState extends State<AiraHomePage>
     DeviceMonitor.instance.stateProvider = () => _state.name;
     DeviceMonitor.instance.start();
     _initSpeech();
+    // 同梱の音声パックの目録を先に読んでおく(最初の返答から即再生できるように)。
+    DeviceMonitor.instance.voicePackVersionProvider =
+        () => VoicePack.instance.versionLabel;
+    unawaited(_initVoicePack());
     _scheduleNextBlink();
     _scheduleAttractTimer();
+    if (ApiSession.instance.config.sensorEnabled) {
+      _approachWatcher = ApproachWatcher(onApproach: _greetApproachingVisitor)..start();
+    }
     // 会話中に口の形が切り替わるたびに初回デコードが走ると、そこだけ
     // カクつく(特に非力な端末では顕著)。起動時に全アバター画像を
     // 一度デコードしてキャッシュしておくことで、本番中のジャンクを避ける。
@@ -190,7 +250,7 @@ class _AiraHomePageState extends State<AiraHomePage>
   String _comboAssetPath(bool eyesOpen, String mouthShape) {
     final eyeKey = eyesOpen ? 'open' : 'closed';
     final mouthKey = _normalizedMouthKey(mouthShape);
-    final dir = _avatarStyle == 'anime' ? 'assets/avatar_anime' : 'assets/avatar';
+    final dir = avatarAssetDirFor(_avatarStyle);
     return '$dir/combined/AIRA_combo_${eyeKey}_$mouthKey.png';
   }
 
@@ -210,7 +270,7 @@ class _AiraHomePageState extends State<AiraHomePage>
   /// 絵柄を実写風⇔アニメ風に切り替える。切り替え先の画像を先に読み込んでから
   /// 入れ替えるので、切り替えの瞬間にちらつかない。
   Future<void> _toggleAvatarStyle() async {
-    final next = _avatarStyle == 'anime' ? 'photo' : 'anime';
+    final next = toggledAvatarStyle(_avatarStyle);
     final previous = _avatarStyle;
     _avatarStyle = next; // _comboAssetPath が次の絵柄を指すようにして先読みする
     await _precacheAvatarImages();
@@ -224,11 +284,53 @@ class _AiraHomePageState extends State<AiraHomePage>
     _mouthCueTimer?.cancel();
     _blinkTimer?.cancel();
     _attractTimer?.cancel();
+    _approachWatcher?.stop();
     _qrTimer?.cancel();
+    _voicePackSyncTimer?.cancel();
     _pulseController.dispose();
     _audioPlayer.dispose();
     DeviceMonitor.instance.stop();
     super.dispose();
+  }
+
+  /// 同梱の音声パックと、サーバーから受け取った音声パックを使える状態にする。
+  /// 前回までに受け取った分はすぐ使い、新しいものがないか確認する(以後は定期的に確認)。
+  Future<void> _initVoicePack() async {
+    await VoicePack.instance.load();
+    try {
+      final base = await getApplicationSupportDirectory();
+      final dir = Directory('${base.path}/voicepack');
+      _voicePackDir = dir;
+      await VoicePack.instance.attachRemote(dir);
+      unawaited(_syncVoicePack());
+      _voicePackSyncTimer = Timer.periodic(
+        kVoicePackSyncInterval,
+        (_) => unawaited(_syncVoicePack()),
+      );
+    } catch (e) {
+      // 受け取りの準備に失敗しても、同梱の音声と従来のサーバー生成で動く。
+      DeviceMonitor.instance.recordApiFailure('voicepack init: $e');
+    }
+  }
+
+  /// サーバーに新しい音声パックがあれば受け取る。会話中は通信を避けて次回に回す。
+  Future<void> _syncVoicePack() async {
+    final dir = _voicePackDir;
+    if (dir == null || _syncingVoicePack || _state != AppState.idle) return;
+    _syncingVoicePack = true;
+    try {
+      final result = await VoicePackSync(
+        dir: dir,
+        baseUrl: kApiBaseUrl,
+        apiPrefix: ApiSession.instance.apiPrefix,
+        headers: ApiSession.instance.headers(json: false),
+      ).sync();
+      if (result == VoicePackSyncResult.updated) {
+        await VoicePack.instance.attachRemote(dir);
+      }
+    } finally {
+      _syncingVoicePack = false;
+    }
   }
 
   /// 音声認識の準備。起動直後は端末側の音声認識がまだ立ち上がっておらず、
@@ -248,7 +350,7 @@ class _AiraHomePageState extends State<AiraHomePage>
           // error_no_match / error_speech_timeout は「何も聞き取れなかった」とき。
           // ここで終わらせないと、赤いマイクのまま十数秒固まったように見える。
           if (_state == AppState.recording) {
-            unawaited(_finishListen(userStopped: false));
+            unawaited(_onEngineEnded());
             return;
           }
           DeviceMonitor.instance.recordSttFailure(error.errorMsg);
@@ -265,7 +367,7 @@ class _AiraHomePageState extends State<AiraHomePage>
           if (!_heardListeningStatus) return;
           if (status == stt.SpeechToText.notListeningStatus ||
               status == stt.SpeechToText.doneStatus) {
-            unawaited(_finishListen(userStopped: false));
+            unawaited(_onEngineEnded());
           }
         },
       );
@@ -298,6 +400,18 @@ class _AiraHomePageState extends State<AiraHomePage>
     _attractTimer = Timer(_attractIdleDelay, _playAttractMessage);
   }
 
+  /// 人数センサーが「近づいた人がいる」と知らせたときに、AIRAから声をかける。
+  /// 会話中・聞き取り中・読み上げ中は話しかけない。前回の声かけから
+  /// kGreetCooldownSeconds 秒たつまでは、何度知らせが来ても声をかけない(しつこさ防止)。
+  void _greetApproachingVisitor() {
+    if (!mounted || _state != AppState.idle) return;
+    final last = _lastGreetAt;
+    if (last != null && DateTime.now().difference(last).inSeconds < kGreetCooldownSeconds) return;
+    _lastGreetAt = DateTime.now();
+    _attractTimer?.cancel();
+    unawaited(_playAttractMessage());
+  }
+
   /// 誰も話しかけていない状態が続いたときに、AIRAから自分で声をかけて
   /// ブース前を通る人を呼び込む。通常の会話ターンとは独立した仕組みなので、
   /// 失敗しても画面にエラーを出さず、静かに諦めて次のタイマーだけ再設定する
@@ -305,8 +419,16 @@ class _AiraHomePageState extends State<AiraHomePage>
   Future<void> _playAttractMessage() async {
     if (!mounted || _state != AppState.idle) return;
 
-    final message =
-        _strings.attractMessages[_random.nextInt(_strings.attractMessages.length)];
+    // インターネットに出られない間は、呼び込み発話を試さない(失敗を積み上げない)。
+    // 代わりに軽い通信で回復を確かめ、次のタイミングでやり直す。
+    if (NetworkStatus.instance.offline.value) {
+      await NetworkStatus.instance.probe(kApiBaseUrl);
+      if (mounted && _state == AppState.idle) _scheduleAttractTimer();
+      return;
+    }
+
+    final messages = ApiSession.instance.config.brand == 'marion' ? _strings.attractMessagesMarion : _strings.attractMessages;
+    final message = messages[_random.nextInt(messages.length)];
 
     _isAttractSpeech = true;
     final spoke = await _speakText(
@@ -337,12 +459,24 @@ class _AiraHomePageState extends State<AiraHomePage>
     Duration timeout = const Duration(seconds: 8),
   }) async {
     try {
+      // 同梱の音声があれば、サーバーに作らせずにすぐ再生する(通信も待たない)。
+      final packed = await VoicePack.instance.lookup(_locale.tag, text);
+      if (packed != null) {
+        if (!mounted) return false;
+        if (shouldContinue != null && !shouldContinue()) return false;
+        setState(() {
+          _airaReplyText = text;
+        });
+        await _playBytesWithMouthSync(
+          packed.audioBytes,
+          _smoothMouthCues(_parseMouthCues(packed.mouthCuesJson)),
+        );
+        return true;
+      }
+
       final speakResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/speak'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-            },
+            ApiSession.instance.uri('/api/speak'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'text': text,
               'locale': _locale.tag,
@@ -353,6 +487,7 @@ class _AiraHomePageState extends State<AiraHomePage>
       if (speakResponse.statusCode != 200) {
         throw Exception('Speak API failed: ${speakResponse.statusCode}');
       }
+      NetworkStatus.instance.reportSuccess();
 
       if (!mounted) return false;
       if (shouldContinue != null && !shouldContinue()) return false;
@@ -371,6 +506,7 @@ class _AiraHomePageState extends State<AiraHomePage>
       await _playAudioWithMouthSync(audioBase64, _smoothMouthCues(mouthCues));
       return true;
     } catch (e) {
+      NetworkStatus.instance.reportFailure(e);
       DeviceMonitor.instance.recordApiFailure('speak: $e');
       return false;
     }
@@ -392,7 +528,11 @@ class _AiraHomePageState extends State<AiraHomePage>
       setState(() {
         _errorMessage = _locale.isJapanese
             ? '音声認識を準備しています。少しだけお待ちください。'
-            : 'Voice recognition is getting ready. Please wait a moment and try again.';
+            : _locale.isMalay
+                ? 'Pengecaman suara sedang disediakan. Sila tunggu sebentar dan cuba lagi.'
+            : _locale.isSpanish
+                ? 'Estamos preparando el reconocimiento de voz. Espere un momento e inténtelo de nuevo.'
+                : 'Voice recognition is getting ready. Please wait a moment and try again.';
       });
       return;
     }
@@ -409,25 +549,70 @@ class _AiraHomePageState extends State<AiraHomePage>
       _errorMessage = '';
       _heardListeningStatus = false;
     });
+    _carryText = '';
+    _listenRestarts = 0;
+    _listenStartedAt = DateTime.now();
+    _lastWordsAt = DateTime.now();
 
+    await _listenOnce();
+  }
+
+  Future<void> _listenOnce() async {
     await _speech.listen(
       onResult: (result) {
+        if (result.recognizedWords.isNotEmpty) _lastWordsAt = DateTime.now();
         setState(() {
-          _recognizedText = result.recognizedWords;
+          if (_carryText.isEmpty) {
+            _recognizedText = result.recognizedWords;
+          } else if (result.recognizedWords.isEmpty) {
+            _recognizedText = _carryText;
+          } else {
+            final sep = _locale.isJapanese ? '' : ' ';
+            _recognizedText = '$_carryText$sep${result.recognizedWords}';
+          }
         });
       },
       listenOptions: stt.SpeechListenOptions(
         localeId: _locale.sttLocaleId,
-        // 無音が続いたらこちらから切る。指定しないと Android 側の
-        // タイムアウト(十秒前後)まで赤いマイクのまま待たされる。
-        // ただし2秒だと「押してから話し始めるまでの間」にも引っかかり、
-        // 何もしゃべっていないのに即座に「聞き取れませんでした」になって
-        // しまっていたため、話し始めの間も見込んで余裕を持たせる。
-        pauseFor: const Duration(seconds: 5),
-        listenFor: const Duration(seconds: 12),
+        // 「話し終わったらボタンを押す」が基本の操作。押す前にこちらから切ると、
+        // 押したときにはもう送信済みで反応しなくなる。無音で切る時間は長めにとり、
+        // エンジン側に先に切られた場合は _onEngineEnded で聞き直す。
+        pauseFor: const Duration(seconds: 8),
+        listenFor: _maxListenTotal,
         cancelOnError: true,
       ),
     );
+  }
+
+  /// 聞き取りエンジンの側が先に終わったとき(無音の判定・時間切れ・エラー)。
+  ///
+  /// 認識できた文があり、まだ話している最中とみなせるなら、切らずに聞き直して
+  /// 続きをつなげる(ボタンを押すまで待つ)。新しい言葉が一定時間なければ、
+  /// 話し終わったとみなして送信する。何も認識できていなければ従来どおり終える。
+  Future<void> _onEngineEnded() async {
+    if (_state != AppState.recording || _finishingListen) return;
+
+    final now = DateTime.now();
+    final canContinue = _recognizedText.isNotEmpty &&
+        _listenRestarts < _maxListenRestarts &&
+        now.difference(_listenStartedAt) < _maxListenTotal &&
+        now.difference(_lastWordsAt) < _silenceToFinish;
+
+    if (canContinue) {
+      _listenRestarts++;
+      _carryText = _recognizedText;
+      _heardListeningStatus = false;
+      try {
+        // 直前の聞き取りが完全に止まるのを少し待つ。
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (_state != AppState.recording || _finishingListen) return;
+        await _listenOnce();
+        return;
+      } catch (_) {
+        // 聞き直せなかったときは、ここまでの認識結果で終える。
+      }
+    }
+    await _finishListen(userStopped: false);
   }
 
   /// 聞き取りを終えて、結果があれば会話へ、なければすぐマイクを戻す。
@@ -505,6 +690,7 @@ class _AiraHomePageState extends State<AiraHomePage>
     if (_completedTurns < _turnsBeforeSurveyInvite) return replyText;
 
     _surveyInviteSpoken = true;
+    if (_strings.surveyInvitation.isEmpty) return replyText;
     return '$replyText ${_strings.surveyInvitation}';
   }
 
@@ -563,17 +749,18 @@ class _AiraHomePageState extends State<AiraHomePage>
       if (_lastChatAt == null ||
           startedAt.difference(_lastChatAt!) > _chatHistoryTimeout) {
         _chatHistory.clear();
+        _sessionId = _newSessionId();
       }
+      if (_sessionId.isEmpty) _sessionId = _newSessionId();
 
       final chatResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/chat'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-            },
+            ApiSession.instance.uri('/api/chat'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'utterance': utterance,
               'locale': _locale.tag,
+              'deviceId': ApiSession.instance.deviceId,
+              'sessionId': _sessionId,
               'history': _chatHistory,
             }),
             timeout: const Duration(seconds: 8),
@@ -582,6 +769,7 @@ class _AiraHomePageState extends State<AiraHomePage>
       if (chatResponse.statusCode != 200) {
         throw Exception('Chat API failed: ${chatResponse.statusCode}');
       }
+      NetworkStatus.instance.reportSuccess();
 
       final chatData = jsonDecode(chatResponse.body);
       final replyText = chatData['text'] as String;
@@ -610,12 +798,19 @@ class _AiraHomePageState extends State<AiraHomePage>
         _airaReplyText = spokenText;
       });
 
+      // 同梱の音声があれば、サーバーに作らせずにすぐ再生する。
+      final packed = await VoicePack.instance.lookup(_locale.tag, spokenText);
+      if (packed != null) {
+        await _playBytesWithMouthSync(
+          packed.audioBytes,
+          _smoothMouthCues(_parseMouthCues(packed.mouthCuesJson)),
+        );
+        return;
+      }
+
       final speakResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/speak'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-            },
+            ApiSession.instance.uri('/api/speak'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'text': spokenText,
               'locale': _locale.tag,
@@ -636,12 +831,21 @@ class _AiraHomePageState extends State<AiraHomePage>
 
       await _playAudioWithMouthSync(audioBase64, _smoothMouthCues(mouthCues));
     } catch (e) {
+      NetworkStatus.instance.reportFailure(e);
       DeviceMonitor.instance.recordApiFailure('chat: $e');
+      // 通信は生きているのに失敗したときは、端末が停止されていないかを確かめる
+      if (!NetworkStatus.instance.offline.value) {
+        ApiSession.instance.checkStatus();
+      }
       setState(() {
         _state = AppState.idle;
         _errorMessage = _locale.isJapanese
             ? '通信がうまくいきませんでした。もう一度お試しください。'
-            : 'Something went wrong with the connection. Please try again.';
+            : _locale.isMalay
+                ? 'Ada masalah dengan sambungan. Sila cuba lagi.'
+            : _locale.isSpanish
+                ? 'Hubo un problema con la conexión. Inténtelo de nuevo.'
+                : 'Something went wrong with the connection. Please try again.';
       });
       _scheduleAttractTimer();
     }
@@ -668,8 +872,18 @@ class _AiraHomePageState extends State<AiraHomePage>
     return result;
   }
 
+  List<MouthCue> _parseMouthCues(List<dynamic> json) => json
+      .map((e) => MouthCue.fromJson(e as Map<String, dynamic>))
+      .toList();
+
   Future<void> _playAudioWithMouthSync(
     String audioBase64,
+    List<MouthCue> mouthCues,
+  ) =>
+      _playBytesWithMouthSync(base64Decode(audioBase64), mouthCues);
+
+  Future<void> _playBytesWithMouthSync(
+    Uint8List audioBytes,
     List<MouthCue> mouthCues,
   ) async {
     setState(() {
@@ -678,7 +892,6 @@ class _AiraHomePageState extends State<AiraHomePage>
     });
 
     try {
-      final audioBytes = base64Decode(audioBase64);
       await _audioPlayer.setAudioSource(
         _Base64AudioSource(audioBytes),
       );
@@ -757,6 +970,28 @@ class _AiraHomePageState extends State<AiraHomePage>
     );
 
     // アンケート画面から戻ってきたら、再びアイドル検知を始める。
+    if (mounted) {
+      _scheduleAttractTimer();
+    }
+  }
+
+  Future<void> _openGame() async {
+    // アンケートと同じく、画面を離れる前に読み上げと聞き取りを止める
+    _mouthCueTimer?.cancel();
+    await _audioPlayer.stop();
+    if (_speech.isListening) {
+      await _speech.cancel();
+    }
+    _attractTimer?.cancel();
+    _isAttractSpeech = false;
+    if (!mounted) return;
+    setState(() {
+      _state = AppState.idle;
+      _currentMouthShape = 'neutral';
+    });
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => SlotGamePage(locale: _locale)),
+    );
     if (mounted) {
       _scheduleAttractTimer();
     }
@@ -916,18 +1151,36 @@ class _AiraHomePageState extends State<AiraHomePage>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('AIRA Tablet App'),
+        title: const ExpoAiLogo(),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         // マイクは画面下、アンケート導線は画面上。押し間違えないように離しておく。
         actions: [
           SegmentedButton<AppLocale>(
             segments: [
-              for (final locale in AppLocale.values)
+              // マリオン(マレーシア)のデモ機では、FAQの無いスペイン語は出さない
+              for (final locale in AppLocale.values.where((l) => ApiSession.instance.config.allowsLocaleTag(l.tag)))
                 ButtonSegment<AppLocale>(
                   value: locale,
-                  label: Text(locale.switcherLabel),
+                  // 国旗を上に大きく、言語名を下に小さく。3つとも同じ幅・高さにそろえる
+                  label: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(locale.flag, style: const TextStyle(fontSize: 24, height: 1.1)),
+                      Text(
+                        locale.switcherLabel,
+                        style: const TextStyle(fontSize: 12, height: 1.2),
+                      ),
+                    ],
+                  ),
                 ),
             ],
+            style: const ButtonStyle(
+              minimumSize: WidgetStatePropertyAll(Size(84, 52)),
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              ),
+              visualDensity: VisualDensity.standard,
+            ),
             selected: {_locale},
             onSelectionChanged: (selection) {
               setState(() => _locale = selection.first);
@@ -936,11 +1189,19 @@ class _AiraHomePageState extends State<AiraHomePage>
           ),
           const SizedBox(width: 12),
           IconButton.filledTonal(
-            tooltip: _avatarStyle == 'anime' ? 'Photo style' : 'Anime style',
+            tooltip: isAnimeAvatarStyle(_avatarStyle) ? 'Photo style' : 'Anime style',
             icon: const Icon(Icons.face_retouching_natural),
             onPressed: _toggleAvatarStyle,
           ),
           const SizedBox(width: 16),
+          if (ApiSession.instance.config.gameEnabled) ...[
+            FilledButton.icon(
+              onPressed: _openGame,
+              icon: const Icon(Icons.casino),
+              label: Text(_strings.gameCta),
+            ),
+            const SizedBox(width: 16),
+          ],
           FilledButton.icon(
             onPressed: _openSurvey,
             icon: const Icon(Icons.card_giftcard),
@@ -951,6 +1212,81 @@ class _AiraHomePageState extends State<AiraHomePage>
       ),
       body: Column(
         children: [
+          // インターネットに出られないときの警告(来場者にもスタッフにも見えるよう英語を先に出す)
+          ValueListenableBuilder<bool>(
+            valueListenable: NetworkStatus.instance.offline,
+            builder: (context, offline, _) {
+              if (!offline) return const SizedBox.shrink();
+              return Container(
+                width: double.infinity,
+                color: Colors.red[700],
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: const Row(
+                  children: [
+                    Icon(Icons.wifi_off, color: Colors.white),
+                    SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'No internet connection. Please check the Wi-Fi or ask our staff for help.\n'
+                        'インターネットに接続できません。Wi-Fiをご確認の上、スタッフにお声がけください。\n'
+                        '無法連上網路，請檢查 Wi-Fi 或洽工作人員協助。',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          // この端末が停止された・契約が止まっているときの案内(スタッフ向けに英語を先に出す)
+          ValueListenableBuilder<String?>(
+            valueListenable: ApiSession.instance.blocked,
+            builder: (context, reason, _) {
+              if (reason == null) return const SizedBox.shrink();
+              final contract = reason == 'contract_inactive';
+              return Container(
+                width: double.infinity,
+                color: Colors.orange[800],
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Row(
+                  children: [
+                    const Icon(Icons.block, color: Colors.white),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        contract
+                            ? 'This service is currently unavailable. Please contact the administrator.\n'
+                                'ご契約の状態により、現在ご利用いただけません。管理者にお問い合わせください。\n'
+                                '目前無法使用此服務，請聯絡管理員。'
+                            : 'This device has been stopped. Please contact the administrator.\n'
+                                'この端末は停止されています。管理者にお問い合わせください。\n'
+                                '此裝置已被停用，請聯絡管理員。',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
+                    // スタッフ用: 来場者が誤って押さないよう、長押しで動く
+                    TextButton(
+                      onPressed: () {},
+                      onLongPress: () => ApiSession.instance.clear(),
+                      child: const Text(
+                        'Staff: long-press\nto re-enter code\n(長押しで起動コード再入力)',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
           Expanded(
             child: Stack(
               children: [
