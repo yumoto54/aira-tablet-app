@@ -16,6 +16,9 @@ if (-not (Test-Path "android\key.properties")) {
   Write-Warning "android\key.properties not found: debug signing (do not use for production)."
 }
 $defs = @()
+# Pass the pubspec version (e.g. 1.0.0+3) so the dashboard shows the real app version.
+$ver = (Select-String -Path "pubspec.yaml" -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value
+if ($ver) { $defs += "--dart-define=APP_VERSION=$ver" }
 if ($ForceActivation) { $defs += "--dart-define=FORCE_ACTIVATION=true" }
 & $Flutter build apk --release @defs
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
