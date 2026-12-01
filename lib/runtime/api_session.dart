@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -99,6 +101,44 @@ class ApiSession {
 
   bool get provisioned => _token != null;
 
+  /// サーバーに断られている理由。null なら問題なし。
+  /// 'device_revoked'(この端末が停止された) / 'contract_inactive'(契約・クライアントが停止中)。
+  final ValueNotifier<String?> blocked = ValueNotifier<String?>(null);
+
+  /// 登録の状態が変わるたびに増える(画面を作り直すための合図)。
+  final ValueNotifier<int> epoch = ValueNotifier<int>(0);
+
+  /// サーバーの応答から、停止状態を更新する。登録済みの端末だけが対象。
+  void noteResponse(int status, List<int> bodyBytes) {
+    if (!provisioned) return;
+    if (status == 200) {
+      blocked.value = null;
+      return;
+    }
+    if (status != 401 && status != 403) return;
+    var err = '';
+    try {
+      final j = jsonDecode(utf8.decode(bodyBytes));
+      if (j is Map && j['error'] is String) err = j['error'] as String;
+    } catch (_) {}
+    blocked.value = (err == 'contract_inactive' || err == 'tenant_disabled')
+        ? 'contract_inactive'
+        : 'device_revoked';
+  }
+
+  /// 会話などが失敗したときに呼ぶ。停止されていないか、軽い通信で確かめる。
+  Future<void> checkStatus() async {
+    if (!provisioned) return;
+    try {
+      final res = await http
+          .get(uri('/api/config'), headers: headers(json: false))
+          .timeout(const Duration(seconds: 4));
+      noteResponse(res.statusCode, res.bodyBytes);
+    } catch (_) {
+      // 通信できないときは、通信の警告のほうが出る
+    }
+  }
+
   /// 起動コードの入力が必要か。
   bool get needsActivation => !provisioned && (!_hasLegacyKey || _forceActivation);
 
@@ -173,6 +213,7 @@ class ApiSession {
       final res = await http
           .get(uri('/api/config'), headers: headers(json: false))
           .timeout(const Duration(seconds: 4));
+      noteResponse(res.statusCode, res.bodyBytes);
       if (res.statusCode != 200) return;
       final j = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
       final c = j['config'];
@@ -223,7 +264,9 @@ class ApiSession {
     _token = null;
     _deviceId = null;
     config = RuntimeConfig.fromBuild();
+    blocked.value = null;
     final f = await _file();
     if (f != null && await f.exists()) await f.delete();
+    epoch.value++;
   }
 }

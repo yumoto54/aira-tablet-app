@@ -39,4 +39,10 @@ void main() {
     expect(c.gameEnabled, isFalse);
     expect(c.allowsLocaleTag('en-US'), isTrue);
   });
+
+  test('未登録の端末は、サーバーの拒否を「停止」として扱わない', () {
+    final s = ApiSession.instance;
+    s.noteResponse(403, '{"error":"device_revoked"}'.codeUnits);
+    expect(s.blocked.value, isNull);
+  });
 }

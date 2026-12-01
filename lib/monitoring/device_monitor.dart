@@ -130,13 +130,15 @@ class DeviceMonitor {
     _sending = true;
     try {
       final payload = await _buildPayload();
-      await http
+      final res = await http
           .post(
             ApiSession.instance.uri('/api/heartbeat'),
             headers: ApiSession.instance.headers(),
             body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 8));
+      // 停止された端末かどうかを、定期の報告の応答から知る
+      ApiSession.instance.noteResponse(res.statusCode, res.bodyBytes);
     } catch (_) {
       // 監視の失敗で会話を止めない。送れなかった分は次回の送信で追いつく。
     } finally {

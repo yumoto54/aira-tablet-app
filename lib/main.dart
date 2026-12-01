@@ -48,9 +48,12 @@ class _AiraAppState extends State<AiraApp> {
         useMaterial3: true,
       ),
       // 未登録(起動コードが要る)なら登録画面。登録できたら、通常の画面に切り替える。
-      home: ApiSession.instance.needsActivation
-          ? ActivationPage(onActivated: () => setState(() {}))
-          : const AiraHomePage(),
+      home: ValueListenableBuilder<int>(
+        valueListenable: ApiSession.instance.epoch,
+        builder: (context, _, __) => ApiSession.instance.needsActivation
+            ? ActivationPage(onActivated: () => setState(() {}))
+            : const AiraHomePage(key: ValueKey('home')),
+      ),
     );
   }
 }
@@ -830,6 +833,10 @@ class _AiraHomePageState extends State<AiraHomePage>
     } catch (e) {
       NetworkStatus.instance.reportFailure(e);
       DeviceMonitor.instance.recordApiFailure('chat: $e');
+      // 通信は生きているのに失敗したときは、端末が停止されていないかを確かめる
+      if (!NetworkStatus.instance.offline.value) {
+        ApiSession.instance.checkStatus();
+      }
       setState(() {
         _state = AppState.idle;
         _errorMessage = _locale.isJapanese
@@ -1220,14 +1227,59 @@ class _AiraHomePageState extends State<AiraHomePage>
                     SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        'No internet connection. Please ask our staff for help.\n'
-                        'インターネットに接続できません。スタッフにお声がけください。\n'
-                        '無法連上網路，請洽工作人員協助。',
+                        'No internet connection. Please check the Wi-Fi or ask our staff for help.\n'
+                        'インターネットに接続できません。Wi-Fiをご確認の上、スタッフにお声がけください。\n'
+                        '無法連上網路，請檢查 Wi-Fi 或洽工作人員協助。',
                         style: TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.bold,
                           fontSize: 18,
                         ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          // この端末が停止された・契約が止まっているときの案内(スタッフ向けに英語を先に出す)
+          ValueListenableBuilder<String?>(
+            valueListenable: ApiSession.instance.blocked,
+            builder: (context, reason, _) {
+              if (reason == null) return const SizedBox.shrink();
+              final contract = reason == 'contract_inactive';
+              return Container(
+                width: double.infinity,
+                color: Colors.orange[800],
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Row(
+                  children: [
+                    const Icon(Icons.block, color: Colors.white),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        contract
+                            ? 'This service is currently unavailable. Please contact the administrator.\n'
+                                'ご契約の状態により、現在ご利用いただけません。管理者にお問い合わせください。\n'
+                                '目前無法使用此服務，請聯絡管理員。'
+                            : 'This device has been stopped. Please contact the administrator.\n'
+                                'この端末は停止されています。管理者にお問い合わせください。\n'
+                                '此裝置已被停用，請聯絡管理員。',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
+                    // スタッフ用: 来場者が誤って押さないよう、長押しで動く
+                    TextButton(
+                      onPressed: () {},
+                      onLongPress: () => ApiSession.instance.clear(),
+                      child: const Text(
+                        'Staff: long-press\nto re-enter code\n(長押しで起動コード再入力)',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white, fontSize: 12),
                       ),
                     ),
                   ],
