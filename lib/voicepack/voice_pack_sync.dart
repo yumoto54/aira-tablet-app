@@ -30,6 +30,7 @@ class VoicePackSync {
     required this.dir,
     required this.baseUrl,
     this.headers = const {},
+    this.apiPrefix = '/api',
     http.Client? client,
     this.manifestTimeout = const Duration(seconds: 10),
     this.clipTimeout = const Duration(seconds: 20),
@@ -38,6 +39,9 @@ class VoicePackSync {
   final Directory dir;
   final String baseUrl;
   final Map<String, String> headers;
+
+  /// 通常は /api。端末トークンで入るときは /api/d。
+  final String apiPrefix;
   final Duration manifestTimeout;
   final Duration clipTimeout;
   final http.Client _client;
@@ -48,7 +52,7 @@ class VoicePackSync {
   Future<VoicePackSyncResult> sync() async {
     try {
       final res = await _client
-          .get(Uri.parse('$baseUrl/api/voicepack/manifest'), headers: headers)
+          .get(Uri.parse('$baseUrl$apiPrefix/voicepack/manifest'), headers: headers)
           .timeout(manifestTimeout);
       if (res.statusCode != 200) return VoicePackSyncResult.unavailable;
 
@@ -105,7 +109,7 @@ class VoicePackSync {
   Future<bool> _fetchClip(String id) async {
     try {
       final res = await _client
-          .get(Uri.parse('$baseUrl/api/voicepack/clip/$id'), headers: headers)
+          .get(Uri.parse('$baseUrl$apiPrefix/voicepack/clip/$id'), headers: headers)
           .timeout(clipTimeout);
       if (res.statusCode != 200) return false;
       final body = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;

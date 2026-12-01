@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../app_config.dart';
+import '../runtime/api_session.dart';
 
 /// 人数センサー(AIカメラ)の「近づいた人がいる」を、バックエンドに2秒ごとに確かめる。
 /// 映像は扱わない。サーバーから受け取るのは「近づいた回数の通し番号」だけ。
@@ -38,11 +38,8 @@ class ApproachWatcher {
     _busy = true;
     try {
       final response = await _client.get(
-        Uri.parse('$kApiBaseUrl/api/sensor/latest'),
-        headers: {
-          'x-functions-key': kApiFunctionKey,
-          if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-        },
+        ApiSession.instance.uri('/api/sensor/latest'),
+        headers: ApiSession.instance.headers(json: false),
       ).timeout(const Duration(seconds: 5));
       if (response.statusCode != 200) return;
       final seq = ((jsonDecode(response.body) as Map<String, dynamic>)['approachSeq'] as num?)?.toInt();

@@ -10,7 +10,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
+import 'activation_page.dart';
 import 'app_config.dart';
+import 'runtime/api_session.dart';
 import 'l10n/app_locale.dart';
 import 'l10n/app_strings.dart';
 import 'monitoring/device_monitor.dart';
@@ -23,13 +25,20 @@ import 'voicepack/voice_pack.dart';
 import 'voicepack/voice_pack_sync.dart';
 import 'widgets/expo_ai_logo.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await ApiSession.instance.load();
   runApp(const AiraApp());
 }
 
-class AiraApp extends StatelessWidget {
+class AiraApp extends StatefulWidget {
   const AiraApp({super.key});
 
+  @override
+  State<AiraApp> createState() => _AiraAppState();
+}
+
+class _AiraAppState extends State<AiraApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -38,7 +47,10 @@ class AiraApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
         useMaterial3: true,
       ),
-      home: const AiraHomePage(),
+      // 未登録(起動コードが要る)なら登録画面。登録できたら、通常の画面に切り替える。
+      home: ApiSession.instance.needsActivation
+          ? ActivationPage(onActivated: () => setState(() {}))
+          : const AiraHomePage(),
     );
   }
 }
@@ -91,7 +103,7 @@ class _AiraHomePageState extends State<AiraHomePage>
 
   /// アバターの絵柄('photo' / 'anime')。起動時はビルド指定(kAvatarStyle)、
   /// 画面上のボタンでその場で切り替えられる(会場デモ用)。
-  String _avatarStyle = kAvatarStyle;
+  String _avatarStyle = ApiSession.instance.config.avatarStyle;
   String _recognizedText = '';
   String _airaReplyText = '';
   String _currentMouthShape = 'neutral';
@@ -203,7 +215,7 @@ class _AiraHomePageState extends State<AiraHomePage>
     unawaited(_initVoicePack());
     _scheduleNextBlink();
     _scheduleAttractTimer();
-    if (kSensorEnabled) {
+    if (ApiSession.instance.config.sensorEnabled) {
       _approachWatcher = ApproachWatcher(onApproach: _greetApproachingVisitor)..start();
     }
     // 会話中に口の形が切り替わるたびに初回デコードが走ると、そこだけ
@@ -307,10 +319,8 @@ class _AiraHomePageState extends State<AiraHomePage>
       final result = await VoicePackSync(
         dir: dir,
         baseUrl: kApiBaseUrl,
-        headers: {
-          'x-functions-key': kApiFunctionKey,
-          if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-        },
+        apiPrefix: ApiSession.instance.apiPrefix,
+        headers: ApiSession.instance.headers(json: false),
       ).sync();
       if (result == VoicePackSyncResult.updated) {
         await VoicePack.instance.attachRemote(dir);
@@ -414,7 +424,7 @@ class _AiraHomePageState extends State<AiraHomePage>
       return;
     }
 
-    final messages = kBrand == 'marion' ? _strings.attractMessagesMarion : _strings.attractMessages;
+    final messages = ApiSession.instance.config.brand == 'marion' ? _strings.attractMessagesMarion : _strings.attractMessages;
     final message = messages[_random.nextInt(messages.length)];
 
     _isAttractSpeech = true;
@@ -462,12 +472,8 @@ class _AiraHomePageState extends State<AiraHomePage>
       }
 
       final speakResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/speak'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-              if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-            },
+            ApiSession.instance.uri('/api/speak'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'text': text,
               'locale': _locale.tag,
@@ -745,16 +751,12 @@ class _AiraHomePageState extends State<AiraHomePage>
       if (_sessionId.isEmpty) _sessionId = _newSessionId();
 
       final chatResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/chat'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-              if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-            },
+            ApiSession.instance.uri('/api/chat'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'utterance': utterance,
               'locale': _locale.tag,
-              'deviceId': kDeviceId,
+              'deviceId': ApiSession.instance.deviceId,
               'sessionId': _sessionId,
               'history': _chatHistory,
             }),
@@ -804,12 +806,8 @@ class _AiraHomePageState extends State<AiraHomePage>
       }
 
       final speakResponse = await retryingPost(
-            Uri.parse('$kApiBaseUrl/api/speak'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-              if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-            },
+            ApiSession.instance.uri('/api/speak'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode({
               'text': spokenText,
               'locale': _locale.tag,
@@ -1153,7 +1151,7 @@ class _AiraHomePageState extends State<AiraHomePage>
           SegmentedButton<AppLocale>(
             segments: [
               // マリオン(マレーシア)のデモ機では、FAQの無いスペイン語は出さない
-              for (final locale in AppLocale.values.where((l) => !(kBrand == 'marion' && l == AppLocale.es)))
+              for (final locale in AppLocale.values.where((l) => ApiSession.instance.config.allowsLocaleTag(l.tag)))
                 ButtonSegment<AppLocale>(
                   value: locale,
                   // 国旗を上に大きく、言語名を下に小さく。3つとも同じ幅・高さにそろえる
@@ -1189,7 +1187,7 @@ class _AiraHomePageState extends State<AiraHomePage>
             onPressed: _toggleAvatarStyle,
           ),
           const SizedBox(width: 16),
-          if (kGameEnabled) ...[
+          if (ApiSession.instance.config.gameEnabled) ...[
             FilledButton.icon(
               onPressed: _openGame,
               icon: const Icon(Icons.casino),

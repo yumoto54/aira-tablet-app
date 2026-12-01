@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
-import '../app_config.dart';
+import '../runtime/api_session.dart';
 import '../l10n/app_locale.dart';
 import '../l10n/app_strings.dart';
 import 'survey_api.dart';
@@ -268,12 +268,12 @@ class _SurveyFlowPageState extends State<SurveyFlowPage> {
           onVoiceResult: (spoken) => _applyVoiceChoice<FlavorChoice>(
             spoken,
             {
-              for (final c in FlavorChoice.forBrand(kBrand)) c: kFlavorVoiceKeywords[c]!,
+              for (final c in FlavorChoice.forBrand(ApiSession.instance.config.brand)) c: kFlavorVoiceKeywords[c]!,
             },
             (choice) => _draft.flavor = choice,
           ),
           choices: [
-            for (final choice in FlavorChoice.forBrand(kBrand))
+            for (final choice in FlavorChoice.forBrand(ApiSession.instance.config.brand))
               SurveyChoiceButton(
                 label: choice.label(strings),
                 selected: _draft.flavor == choice,

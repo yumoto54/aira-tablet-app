@@ -6,6 +6,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:http/http.dart' as http;
 
 import '../app_config.dart';
+import '../runtime/api_session.dart';
 
 /// タブレットの稼働状況を、一定間隔でバックエンド(/api/heartbeat)に知らせる。
 ///
@@ -109,7 +110,7 @@ class DeviceMonitor {
     } catch (_) {}
 
     return {
-      'deviceId': kDeviceId,
+      'deviceId': ApiSession.instance.deviceId,
       'appVersion': kAppVersion,
       'voicePackVersion': voicePackVersionProvider?.call(),
       'appState': stateProvider?.call(),
@@ -131,12 +132,8 @@ class DeviceMonitor {
       final payload = await _buildPayload();
       await http
           .post(
-            Uri.parse('$kApiBaseUrl/api/heartbeat'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-functions-key': kApiFunctionKey,
-              if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-            },
+            ApiSession.instance.uri('/api/heartbeat'),
+            headers: ApiSession.instance.headers(),
             body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 8));

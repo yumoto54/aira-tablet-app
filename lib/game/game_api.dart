@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../app_config.dart';
+import '../runtime/api_session.dart';
 import '../l10n/app_locale.dart';
 
 /// スロットを1回回した結果。抽選はサーバーで行い、アプリは絵柄を表示するだけ。
@@ -57,13 +57,9 @@ Future<SpinOutcome> spinSlot({
   try {
     final response = await httpClient
         .post(
-          Uri.parse('$kApiBaseUrl/api/game/spin'),
-          headers: {
-            'Content-Type': 'application/json',
-            'x-functions-key': kApiFunctionKey,
-            if (kTenantId.isNotEmpty) 'x-tenant-id': kTenantId,
-          },
-          body: jsonEncode({'deviceId': kDeviceId, 'locale': locale.tag}),
+          ApiSession.instance.uri('/api/game/spin'),
+          headers: ApiSession.instance.headers(),
+          body: jsonEncode({'deviceId': ApiSession.instance.deviceId, 'locale': locale.tag}),
         )
         .timeout(const Duration(seconds: 15));
 

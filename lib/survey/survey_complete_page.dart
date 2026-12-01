@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../app_config.dart';
+import '../runtime/api_session.dart';
 import '../game/slot_game_page.dart';
 import '../l10n/app_locale.dart';
 import '../l10n/app_strings.dart';
@@ -76,7 +76,7 @@ class SurveyCompletePage extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 48),
-                if (kGameEnabled) ...[
+                if (ApiSession.instance.config.gameEnabled) ...[
                   FilledButton.icon(
                     onPressed: () => Navigator.of(context).push(
                       MaterialPageRoute<void>(
