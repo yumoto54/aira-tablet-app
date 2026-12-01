@@ -50,7 +50,7 @@ class _AiraAppState extends State<AiraApp> {
       // 未登録(起動コードが要る)なら登録画面。登録できたら、通常の画面に切り替える。
       home: ValueListenableBuilder<int>(
         valueListenable: ApiSession.instance.epoch,
-        builder: (context, _, __) => ApiSession.instance.needsActivation
+        builder: (context, _, _) => ApiSession.instance.needsActivation
             ? ActivationPage(onActivated: () => setState(() {}))
             : const AiraHomePage(key: ValueKey('home')),
       ),
