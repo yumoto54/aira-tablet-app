@@ -10,8 +10,10 @@ export 'api_secrets.dart';
 const String kDeviceId =
     String.fromEnvironment('DEVICE_ID', defaultValue: 'tablet-unknown');
 
-/// ダッシュボードに表示するアプリの版。アプリを更新したら上げる。
-const String kAppVersion = '0.4.1';
+/// ダッシュボードに表示するアプリの版。配布スクリプト(tools/distribute.ps1)が、
+/// pubspec.yaml の version(例: 1.0.0+3)を --dart-define=APP_VERSION= で渡す。
+/// 指定なしのビルドでは、下の既定値になる。
+const String kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.4.1');
 
 /// サーバーに新しい音声パックが無いか確認する間隔(会話中でないときだけ確認する)。
 const Duration kVoicePackSyncInterval = Duration(minutes: 30);
