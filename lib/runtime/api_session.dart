@@ -8,6 +8,52 @@ import 'package:path_provider/path_provider.dart';
 
 import '../app_config.dart';
 
+/// 画面に出す「よくある質問」のボタン。タップすると、そのFAQの答え(用意した音声)で答える。
+class QuickQuestion {
+  const QuickQuestion({required this.faqId, required this.labels});
+
+  final String faqId;
+
+  /// 言語のタグ(例: ja-JP)ごとのボタンの文字。
+  final Map<String, String> labels;
+
+  /// その言語の文字。無ければ英語、それも無ければ最初の文字。
+  String labelFor(String tag) => labels[tag] ?? labels['en-US'] ?? (labels.values.isEmpty ? '' : labels.values.first);
+
+  Map<String, dynamic> toJson() => {'faqId': faqId, 'labels': labels};
+
+  static List<QuickQuestion> listFrom(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <QuickQuestion>[];
+    for (final q in raw) {
+      if (q is! Map) continue;
+      final id = q['faqId'];
+      final l = q['labels'];
+      if (id is! String || id.isEmpty || l is! Map) continue;
+      final labels = <String, String>{};
+      l.forEach((k, v) {
+        if (k is String && v is String && v.trim().isNotEmpty) labels[k] = v.trim();
+      });
+      if (labels.isEmpty) continue;
+      out.add(QuickQuestion(faqId: id, labels: labels));
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+}
+
+/// 呼び込みの言葉(言語のタグごと)を読む。形がおかしいものは捨てる。
+Map<String, List<String>> attractFrom(Object? raw) {
+  if (raw is! Map) return const {};
+  final out = <String, List<String>>{};
+  raw.forEach((k, v) {
+    if (k is! String || v is! List) return;
+    final lines = v.whereType<String>().map((x) => x.trim()).where((x) => x.isNotEmpty).toList();
+    if (lines.isNotEmpty) out[k] = lines;
+  });
+  return out;
+}
+
 /// 起動時にサーバーから受け取る、このタブレットの設定。
 /// 端末が「起動コード」で登録されていないとき(従来のビルド)は、ビルド時の指定(dart-define)から作る。
 class RuntimeConfig {
@@ -19,6 +65,8 @@ class RuntimeConfig {
     required this.sensorEnabled,
     required this.gameEnabled,
     required this.locales,
+    this.attract = const {},
+    this.quickQuestions = const [],
   });
 
   final String tenantId;
@@ -30,6 +78,12 @@ class RuntimeConfig {
 
   /// 使う言語のタグ(例: en-US, ja-JP, es-US, ms-MY)。
   final List<String> locales;
+
+  /// 管理画面で決めた呼び込みの言葉(言語のタグごと)。空なら、アプリに入っている言葉を使う。
+  final Map<String, List<String>> attract;
+
+  /// 管理画面で決めた質問ボタン。空ならボタンを出さない。
+  final List<QuickQuestion> quickQuestions;
 
   /// 従来どおり、ビルド時の指定から作る。
   factory RuntimeConfig.fromBuild() {
@@ -59,6 +113,23 @@ class RuntimeConfig {
       locales: loc is List
           ? loc.whereType<String>().toList()
           : const ['en-US', 'ja-JP', 'es-US', 'ms-MY'],
+      attract: attractFrom(j['attract']),
+      quickQuestions: QuickQuestion.listFrom(j['quickQuestions']),
+    );
+  }
+
+  /// 呼び込みの言葉と質問ボタンだけを、サーバーの値に入れ替えたもの(従来のビルド用)。
+  RuntimeConfig withBooth(Map<String, dynamic> j) {
+    return RuntimeConfig(
+      tenantId: tenantId,
+      displayName: displayName,
+      brand: brand,
+      avatarStyle: avatarStyle,
+      sensorEnabled: sensorEnabled,
+      gameEnabled: gameEnabled,
+      locales: locales,
+      attract: attractFrom(j['attract']),
+      quickQuestions: QuickQuestion.listFrom(j['quickQuestions']),
     );
   }
 
@@ -70,6 +141,8 @@ class RuntimeConfig {
         'sensorEnabled': sensorEnabled,
         'gameEnabled': gameEnabled,
         'locales': locales,
+        'attract': attract,
+        'quickQuestions': quickQuestions.map((q) => q.toJson()).toList(),
       };
 
   /// この言語を使ってよいか。サーバー設定の言語が空(想定外)のときは、すべて許す。
@@ -193,7 +266,28 @@ class ApiSession {
     } catch (_) {
       // 読めなければ、未登録として扱う
     }
-    if (provisioned) await refreshConfig();
+    if (provisioned) {
+      await refreshConfig();
+    } else if (_hasLegacyKey) {
+      await refreshBooth();
+    }
+  }
+
+  /// 従来のビルド(functionキーで入る端末)用: 呼び込みの言葉と質問ボタンだけをサーバーから受け取る。
+  /// 通信できない・古いサーバーのときは、アプリに入っている言葉のまま動く。
+  Future<void> refreshBooth() async {
+    if (provisioned || !_hasLegacyKey) return;
+    try {
+      final res = await http
+          .get(uri('/api/config'), headers: headers(json: false))
+          .timeout(const Duration(seconds: 4));
+      if (res.statusCode != 200) return;
+      final j = jsonDecode(utf8.decode(res.bodyBytes));
+      final c = j is Map<String, dynamic> ? j['config'] : null;
+      if (c is Map<String, dynamic>) config = config.withBooth(c);
+    } catch (_) {
+      // アプリに入っている言葉で続ける
+    }
   }
 
   Future<void> _save() async {

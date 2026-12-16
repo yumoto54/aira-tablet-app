@@ -427,7 +427,11 @@ class _AiraHomePageState extends State<AiraHomePage>
       return;
     }
 
-    final messages = ApiSession.instance.config.brand == 'marion' ? _strings.attractMessagesMarion : _strings.attractMessages;
+    // 管理画面で呼び込みの言葉が決めてあれば、それを使う。無ければアプリに入っている言葉。
+    final fromServer = ApiSession.instance.config.attract[_locale.tag] ?? const <String>[];
+    final messages = fromServer.isNotEmpty
+        ? fromServer
+        : (ApiSession.instance.config.brand == 'marion' ? _strings.attractMessagesMarion : _strings.attractMessages);
     final message = messages[_random.nextInt(messages.length)];
 
     _isAttractSpeech = true;
@@ -742,7 +746,45 @@ class _AiraHomePageState extends State<AiraHomePage>
     );
   }
 
-  Future<void> _sendToBackend() async {
+  /// 質問ボタンをタップしたとき。聞き取りをせず、そのFAQの答えを返してもらう(AIを使わない)。
+  Future<void> _askQuickQuestion(QuickQuestion q) async {
+    if (!mounted || _state != AppState.idle) return;
+    _attractTimer?.cancel();
+    _isAttractSpeech = false;
+    setState(() {
+      _recognizedText = q.labelFor(_locale.tag);
+      _airaReplyText = '';
+      _errorMessage = '';
+      _state = AppState.sending;
+    });
+    await _sendToBackend(faqId: q.faqId);
+  }
+
+  Widget _buildQuickQuestions() {
+    final qs = ApiSession.instance.config.quickQuestions;
+    if (qs.isEmpty || _state != AppState.idle) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final q in qs)
+            OutlinedButton(
+              onPressed: () => _askQuickQuestion(q),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+              ),
+              child: Text(q.labelFor(_locale.tag), style: const TextStyle(fontSize: 16)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _sendToBackend({String? faqId}) async {
     try {
       final utterance = _recognizedText;
       final startedAt = DateTime.now();
@@ -762,6 +804,7 @@ class _AiraHomePageState extends State<AiraHomePage>
               'deviceId': ApiSession.instance.deviceId,
               'sessionId': _sessionId,
               'history': _chatHistory,
+              if (faqId != null) 'faqId': faqId,
             }),
             timeout: const Duration(seconds: 8),
           );
@@ -1355,6 +1398,7 @@ class _AiraHomePageState extends State<AiraHomePage>
               ],
             ),
           ),
+          _buildQuickQuestions(),
           Padding(
             padding: const EdgeInsets.all(32),
             child: _buildMicButton(),
@@ -1365,15 +1409,20 @@ class _AiraHomePageState extends State<AiraHomePage>
   }
 }
 
+// just_audio の StreamAudioSource は「試験的」扱いだが、同梱音声の再生に使っている。
+// 新しい Flutter では警告になり、自動チェックが止まるため、ここだけ警告を外す。
+// ignore: experimental_member_use
 class _Base64AudioSource extends StreamAudioSource {
   final Uint8List _buffer;
 
   _Base64AudioSource(this._buffer);
 
   @override
+  // ignore: experimental_member_use
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     start ??= 0;
     end ??= _buffer.length;
+    // ignore: experimental_member_use
     return StreamAudioResponse(
       sourceLength: _buffer.length,
       contentLength: end - start,
