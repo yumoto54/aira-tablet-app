@@ -45,4 +45,41 @@ void main() {
     s.noteResponse(403, '{"error":"device_revoked"}'.codeUnits);
     expect(s.blocked.value, isNull);
   });
+
+  test('呼び込みの言葉と質問ボタンを読み、形のおかしいものは捨てる', () {
+    final c = RuntimeConfig.fromJson({
+      'tenantId': 'acme',
+      'attract': {
+        'ja-JP': ['ようこそ!', '  ', 3],
+        'en-US': 'not a list',
+      },
+      'quickQuestions': [
+        {'faqId': 'price', 'labels': {'ja-JP': '値段は?', 'en-US': 'Price?'}},
+        {'faqId': '', 'labels': {'en-US': 'x'}},
+        {'faqId': 'nolabel', 'labels': {}},
+      ],
+    });
+    expect(c.attract['ja-JP'], ['ようこそ!']);
+    expect(c.attract.containsKey('en-US'), isFalse);
+    expect(c.quickQuestions.length, 1);
+    expect(c.quickQuestions.first.labelFor('ja-JP'), '値段は?');
+    expect(c.quickQuestions.first.labelFor('ms-MY'), 'Price?');
+    final again = RuntimeConfig.fromJson(c.toJson());
+    expect(again.quickQuestions.first.faqId, 'price');
+    expect(again.attract['ja-JP'], ['ようこそ!']);
+  });
+
+  test('従来のビルドは、呼び込みの言葉と質問ボタンだけを入れ替える', () {
+    final c = RuntimeConfig.fromBuild().withBooth({
+      'tenantId': 'other',
+      'attract': {'en-US': ['Welcome!']},
+      'quickQuestions': [
+        {'faqId': 'hours', 'labels': {'en-US': 'Opening hours?'}},
+      ],
+    });
+    expect(c.tenantId, RuntimeConfig.fromBuild().tenantId);
+    expect(c.attract['en-US'], ['Welcome!']);
+    expect(c.quickQuestions.single.faqId, 'hours');
+    expect(RuntimeConfig.fromJson(<String, dynamic>{}).quickQuestions, isEmpty);
+  });
 }
