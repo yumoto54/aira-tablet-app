@@ -1409,15 +1409,20 @@ class _AiraHomePageState extends State<AiraHomePage>
   }
 }
 
+// just_audio の StreamAudioSource は「試験的」扱いだが、同梱音声の再生に使っている。
+// 新しい Flutter では警告になり、自動チェックが止まるため、ここだけ警告を外す。
+// ignore: experimental_member_use
 class _Base64AudioSource extends StreamAudioSource {
   final Uint8List _buffer;
 
   _Base64AudioSource(this._buffer);
 
   @override
+  // ignore: experimental_member_use
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     start ??= 0;
     end ??= _buffer.length;
+    // ignore: experimental_member_use
     return StreamAudioResponse(
       sourceLength: _buffer.length,
       contentLength: end - start,
